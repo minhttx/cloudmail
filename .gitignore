@@ -1,0 +1,6 @@
+node_modules/
+.wrangler/
+.cloudflare/
+install.json
+# Written by cloudmail setup before it moved to cf; setup now reads it once into install.json.
+wrangler.jsonc

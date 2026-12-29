@@ -1,0 +1,25 @@
+{
+  "name": "cloudmail",
+  "private": true,
+  "type": "module",
+  "cloudflare": {
+    "label": "Cloudmail",
+    "products": ["Workers", "D1", "R2", "Durable Objects", "Email Routing", "Email Sending"]
+  },
+  "scripts": {
+    "deploy": "cf deploy",
+    "types": "cf workers types",
+    "typecheck": "cf workers types && tsc --noEmit && tsc --noEmit -p web"
+  },
+  "dependencies": {
+    "postal-mime": "^4.2.1",
+    "tldts": "^7.6.6"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.1",
+    "@types/node": "^26.6.11",
+    "cf": "1.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

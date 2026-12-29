@@ -1,0 +1,179 @@
+import { Database } from "bun:sqlite";
+import { beforeEach, expect, test } from "bun:test";
+import { encodedSize } from "../src/api";
+import { htmlToText, textToHtml } from "../src/util";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
+
+let db: Database;
+let bucket: ReturnType<typeof r2>;
+let sent: Record<string, unknown>[];
+let sendError: { code: string; message: string } | null;
+let env: Env;
+
+beforeEach(() => {
+  db = new Database(":memory:");
+  migrate(db);
+  addMailbox(db, "me@example.org", { name: "Me" });
+  bucket = r2();
+  sent = [];
+  sendError = null;
+  env = {
+    DB: d1(db),
+    BUCKET: bucket,
+    WATCHERS: watchers(),
+    API_TOKEN: "test-token",
+    EMAIL: {
+      send: async (m: Record<string, unknown>) => {
+        if (sendError) throw sendError;
+        sent.push(m);
+        return { messageId: `sent-${sent.length}@example.org` };
+      },
+    },
+  } as unknown as Env;
+});
+
+function api(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
+  return request(env, "test-token", method, path, body, headers);
+}
+
+const b64 = (s: string | Uint8Array) => Buffer.from(s).toString("base64");
+
+test("sends attachments through the binding and keeps them in Sent", async () => {
+  const pdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x00, 0xff, 0x10]);
+  const res = await api("POST", "/api/send", {
+    to: ["Ann <ann@example.net>"],
+    subject: "Report",
+    text: "Attached.",
+    attachments: [
+      { filename: "report.pdf", mime_type: "application/pdf", content: b64(pdf) },
+      { filename: "../notes\r\n.txt", mime_type: "Bad Type", content: b64("hello") },
+    ],
+  });
+  expect(res.status).toBe(200);
+  const out = (await res.json()) as { thread_id: string; message: { id: string; attachments: { id: string; filename: string; mime_type: string; size: number; inline: boolean }[] } };
+
+  expect(sent).toHaveLength(1);
+  // The binding gets the bytes themselves: a string content is sent as the file's literal text.
+  expect(sent[0].attachments).toEqual([
+    { disposition: "attachment", filename: "report.pdf", type: "application/pdf", content: pdf },
+    { disposition: "attachment", filename: ".._notes.txt", type: "application/octet-stream", content: new TextEncoder().encode("hello") },
+  ]);
+
+  const atts = out.message.attachments;
+  expect(atts.map((a) => [a.filename, a.mime_type, a.size, a.inline])).toEqual([
+    ["report.pdf", "application/pdf", 8, false],
+    [".._notes.txt", "application/octet-stream", 5, false],
+  ]);
+  const download = await api("GET", `/api/attachments/${atts[0].id}`);
+  expect(download.headers.get("content-type")).toBe("application/pdf");
+  expect(new Uint8Array(await download.arrayBuffer())).toEqual(pdf);
+
+  const thread = (await (await api("GET", `/api/threads/${out.thread_id}`)).json()) as { thread: { has_attachments: boolean } };
+  expect(thread.thread.has_attachments).toBe(true);
+  const listed = (await (await api("GET", "/api/threads?folder=sent")).json()) as { threads: { has_attachments: boolean }[] };
+  expect(listed.threads[0].has_attachments).toBe(true);
+});
+
+test("a message without attachments sends none", async () => {
+  const res = await api("POST", "/api/send", { to: ["ann@example.net"], subject: "Hi", text: "Hello" });
+  expect(res.status).toBe(200);
+  expect(sent[0].attachments).toBeUndefined();
+  expect(bucket.objects.size).toBe(0);
+  const listed = (await (await api("GET", "/api/threads?folder=sent")).json()) as { threads: { has_attachments: boolean }[] };
+  expect(listed.threads[0].has_attachments).toBe(false);
+});
+
+test("rejects malformed attachments before sending", async () => {
+  const base = { to: ["ann@example.net"], subject: "Hi", text: "Hello" };
+  for (const [attachments, message] of [
+    [{}, "attachments must be an array"],
+    [[{ mime_type: "text/plain", content: "aGk=" }], "attachments[0].filename is required"],
+    [[{ filename: "a.txt", content: 5 }], "attachments[0].content must be a base64 string"],
+    [[{ filename: "a.txt", content: "not base64!" }], "attachments[0].content is not valid base64"],
+    [[{ filename: "a.txt", content: "aGk" }], "attachments[0].content is not valid base64"],
+    [Array.from({ length: 33 }, () => ({ filename: "a.txt", content: "aGk=" })), "too many attachments (33); at most 32"],
+  ] as const) {
+    const res = await api("POST", "/api/send", { ...base, attachments });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe(message);
+  }
+  expect(sent).toHaveLength(0);
+});
+
+test("refuses attachments past the Email Service's 5 MiB message limit", async () => {
+  const big = new Uint8Array(3_900_000);
+  const res = await api("POST", "/api/send", {
+    to: ["ann@example.net"],
+    subject: "Big",
+    text: "Too big",
+    attachments: [{ filename: "big.bin", mime_type: "application/octet-stream", content: b64(big) }],
+  });
+  expect(res.status).toBe(413);
+  expect(((await res.json()) as { error: string }).error).toMatch(/^the attachments are too large \(3\.7 MiB\): .* at most 5\.0 MiB per message once encoded, which leaves about 3\.\d MiB for attachments$/);
+  expect(sent).toHaveLength(0);
+
+  // Just under the limit goes out.
+  const fits = new Uint8Array(3_600_000);
+  const ok = await api("POST", "/api/send", {
+    to: ["ann@example.net"],
+    subject: "Fits",
+    text: "Fits",
+    attachments: [{ filename: "fits.bin", mime_type: "application/octet-stream", content: b64(fits) }],
+  });
+  expect(ok.status).toBe(200);
+  expect(encodedSize(3_600_000)).toBeLessThan(5 * 1024 * 1024);
+});
+
+test("a request far past the limit isn't read", async () => {
+  const res = await api("POST", "/api/send", { to: ["ann@example.net"], text: "x" }, { "content-length": String(11 * 1024 * 1024) });
+  expect(res.status).toBe(413);
+  expect(sent).toHaveLength(0);
+});
+
+test("the Email Service's own size refusal is a 413, not a gateway error", async () => {
+  sendError = { code: "E_CONTENT_TOO_LARGE", message: "Email content exceeds size limit" };
+  const res = await api("POST", "/api/send", {
+    to: ["ann@example.net"],
+    subject: "Hi",
+    text: "Hello",
+    attachments: [{ filename: "a.txt", mime_type: "text/plain", content: "aGk=" }],
+  });
+  expect(res.status).toBe(413);
+  expect(bucket.objects.size).toBe(0);
+});
+
+test("a reply with an attachment joins the thread", async () => {
+  const first = (await (await api("POST", "/api/send", { to: ["ann@example.net"], subject: "Plan", text: "v1" })).json()) as {
+    thread_id: string;
+    message: { id: string };
+  };
+  const res = await api("POST", "/api/send", {
+    to: ["ann@example.net"],
+    subject: "Re: Plan",
+    text: "v2 attached",
+    reply_to_message_id: first.message.id,
+    attachments: [{ filename: "plan.txt", mime_type: "text/plain", content: b64("v2") }],
+  });
+  const out = (await res.json()) as { thread_id: string };
+  expect(out.thread_id).toBe(first.thread_id);
+  expect((sent[1].headers as Record<string, string>)["In-Reply-To"]).toBe("<sent-1@example.org>");
+  const thread = (await (await api("GET", `/api/threads/${first.thread_id}`)).json()) as {
+    thread: { has_attachments: boolean };
+    messages: { attachments: unknown[] }[];
+  };
+  expect(thread.thread.has_attachments).toBe(true);
+  expect(thread.messages.map((m) => m.attachments.length)).toEqual([0, 1]);
+});
+
+test("links in plain text leave the quote, bracket or punctuation around them out", () => {
+  const link = (text: string) => textToHtml(text).match(/href="([^"]*)"/)?.[1];
+  expect(link("cloudmail connect 'https://x.dev/invite/inv_1'")).toBe("https://x.dev/invite/inv_1");
+  expect(link('see "https://x.dev/a".')).toBe("https://x.dev/a");
+  expect(link("(at https://x.dev/a?b=1&c=2)")).toBe("https://x.dev/a?b=1&amp;c=2");
+  expect(link("https://en.wikipedia.org/wiki/Mail_(protocol), then")).toBe("https://en.wikipedia.org/wiki/Mail_(protocol)");
+  expect(textToHtml("go to https://x.dev/a!")).toContain('<a href="https://x.dev/a">https://x.dev/a</a>!');
+});
+
+test("htmlToText does not double-unescape HTML entities", () => {
+  expect(htmlToText("<p>A &amp; B &amp;lt;tag&amp;gt; &lt;ok&gt;</p>")).toBe("A & B &lt;tag&gt; <ok>");
+});
